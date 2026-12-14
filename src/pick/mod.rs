@@ -7,6 +7,7 @@
 //! closes the whole float.
 
 mod float;
+mod form;
 mod running;
 mod tasks;
 

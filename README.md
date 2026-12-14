@@ -12,6 +12,8 @@ Neovim (overseer.nvim / neotest), from a shell, or from a mise task picker.
 - **Picker** (`rextask pick`, ratatui): mise tasks above, open task windows
   below, as two Rex panes in one float. Run it from a shell, or bind it via
   a Rex action that calls `rextask pick` (Neovim goes through that action).
+  A task with a mise `usage` spec opens a form for its flags and arguments
+  first. `ctrl-e` opens the form for any task.
 
 ## CLI
 

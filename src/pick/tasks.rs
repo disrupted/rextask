@@ -1,3 +1,4 @@
+use super::form::{self, Form, Outcome, Spec};
 use super::{ACCENT, Ctx, Flow, PaneApp, bold, dim, help_line, prompt_line, scroll, tilde};
 use crate::run::{self, RunOpts};
 use anyhow::Result;
@@ -11,7 +12,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 #[derive(Deserialize)]
 struct MiseTask {
@@ -34,6 +38,11 @@ struct MiseTask {
 impl MiseTask {
     fn description(&self) -> &str {
         self.description.as_deref().unwrap_or("")
+    }
+
+    /// `usage` is the unrendered spec, so it only tells whether there is one.
+    fn has_params(&self) -> bool {
+        self.usage.as_deref().is_some_and(|u| !u.trim().is_empty())
     }
 
     fn run_lines(&self) -> Vec<String> {
@@ -82,6 +91,12 @@ struct Match {
     hits: Vec<u32>,
 }
 
+enum SpecState {
+    Loading,
+    Ready(Spec),
+    Failed(String),
+}
+
 pub(super) struct TasksPane {
     tasks: Vec<MiseTask>,
     error: Option<String>,
@@ -89,8 +104,11 @@ pub(super) struct TasksPane {
     matches: Vec<Match>,
     selected: usize,
     offset: usize,
-    /// Some while editing extra arguments for the selected task.
-    args: Option<String>,
+    /// Some while filling in the parameters of a task.
+    form: Option<Form>,
+    specs: HashMap<String, SpecState>,
+    spec_tx: Sender<(String, Result<Spec>)>,
+    spec_rx: Receiver<(String, Result<Spec>)>,
     matcher: Matcher,
 }
 
@@ -111,6 +129,7 @@ impl TasksPane {
             ),
             Err(e) => (vec![], Some(format!("can't run mise: {e}"))),
         };
+        let (spec_tx, spec_rx) = mpsc::channel();
         let mut pane = Self {
             tasks,
             error,
@@ -118,7 +137,10 @@ impl TasksPane {
             matches: vec![],
             selected: 0,
             offset: 0,
-            args: None,
+            form: None,
+            specs: HashMap::new(),
+            spec_tx,
+            spec_rx,
             matcher: Matcher::new(Config::DEFAULT),
         };
         pane.refilter();
@@ -150,58 +172,88 @@ impl TasksPane {
         self.offset = 0;
     }
 
-    /// The line being edited: the args prompt when open, else the query.
-    fn input(&mut self) -> &mut String {
-        match &mut self.args {
-            Some(args) => args,
-            None => &mut self.query,
-        }
-    }
-
     fn current(&self) -> Option<&MiseTask> {
         self.matches.get(self.selected).map(|m| &self.tasks[m.task])
     }
 
-    fn launch(&self, ctx: &Ctx, minimized: bool) -> Result<Flow> {
+    /// Load the usage spec of the selected task in the background.
+    fn prefetch(&mut self, dir: &Path) {
+        let Some(task) = self.current().filter(|t| t.has_params()) else {
+            return;
+        };
+        if self.specs.contains_key(&task.name) {
+            return;
+        }
+        let (name, dir, tx) = (task.name.clone(), dir.to_owned(), self.spec_tx.clone());
+        self.specs.insert(name.clone(), SpecState::Loading);
+        std::thread::spawn(move || {
+            let spec = form::fetch(&name, &dir);
+            let _ = tx.send((name, spec));
+        });
+    }
+
+    fn spec(&mut self, task: &str, dir: &Path) -> Result<Spec> {
+        if let Some(SpecState::Ready(spec)) = self.specs.get(task) {
+            return Ok(spec.clone());
+        }
+        let spec = form::fetch(task, dir)?;
+        self.specs
+            .insert(task.into(), SpecState::Ready(spec.clone()));
+        Ok(spec)
+    }
+
+    /// Run the selected task, or open its form first when it takes parameters.
+    fn open(&mut self, ctx: &Ctx, minimized: bool, always_form: bool) -> Result<Flow> {
         let Some(task) = self.current() else {
             return Ok(Flow::Continue);
         };
-        let mut cmd = vec!["mise".to_string(), "run".into(), task.name.clone()];
-        if let Some(args) = &self.args {
-            cmd.extend(args.split_whitespace().map(str::to_owned));
-        }
-        ctx.launch(RunOpts {
-            cmd,
-            name: Some(format!("mise {}", task.name)),
-            key: None,
-            replace: true,
-            cwd: Some(ctx.dir.clone()),
-            bounds: run::DEFAULT_BOUNDS,
-            minimized,
-            focus: !minimized,
-            id: None,
-            origin: Some("picker".into()),
-            env: None,
-        })?;
-        Ok(Flow::Quit)
+        let name = task.name.clone();
+        let spec = if task.has_params() {
+            // without a spec the form still takes free-form arguments
+            self.spec(&name, &ctx.dir).unwrap_or_else(|e| {
+                self.error = Some(format!("{e:#}"));
+                Spec::default()
+            })
+        } else if always_form {
+            Spec::default()
+        } else {
+            return launch(ctx, &name, Vec::new(), minimized);
+        };
+        self.form = Some(Form::new(&name, &spec));
+        Ok(Flow::Continue)
     }
 
-    fn try_launch(&mut self, ctx: &Ctx, minimized: bool) -> Flow {
-        self.launch(ctx, minimized).unwrap_or_else(|e| {
+    fn try_open(&mut self, ctx: &Ctx, minimized: bool, always_form: bool) -> Flow {
+        self.open(ctx, minimized, always_form).unwrap_or_else(|e| {
             self.error = Some(format!("{e:#}"));
             Flow::Continue
         })
     }
 
-    fn detail(&self, ctx: &Ctx) -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
-        if let Some(args) = &self.args {
-            lines.push(prompt_line("args", args, ctx));
-            lines.push(Line::styled(
-                "   appended to `mise run <task>` · enter run · esc cancel",
-                dim(),
-            ));
+    fn form_key(&mut self, k: KeyEvent, ctx: &Ctx) -> Flow {
+        let Some(form) = self.form.as_mut() else {
+            return Flow::Continue;
+        };
+        match form.key(k) {
+            Outcome::Edit => Flow::Continue,
+            Outcome::Cancel => {
+                self.form = None;
+                Flow::Continue
+            }
+            Outcome::Run { minimized } => {
+                let run = form
+                    .argv()
+                    .and_then(|argv| launch(ctx, &form.task, argv, minimized));
+                run.unwrap_or_else(|e| {
+                    self.error = Some(format!("{e:#}"));
+                    Flow::Continue
+                })
+            }
         }
+    }
+
+    fn detail(&self) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
         let Some(t) = self.current() else {
             return lines;
         };
@@ -222,22 +274,58 @@ impl TasksPane {
             let prefix = if i == 0 { " $ " } else { "   " };
             lines.push(Line::styled(format!("{prefix}{l}"), dim()));
         }
-        if let Some(usage) = t.usage.as_deref().filter(|u| !u.trim().is_empty()) {
-            for l in usage
-                .lines()
-                .filter(|l| l.trim_start().starts_with(['a', 'f']))
-            {
-                lines.push(Line::styled(
-                    format!("   {}", l.trim()),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
+        let usage = match self.specs.get(&t.name) {
+            Some(SpecState::Ready(spec)) => spec.usage.clone(),
+            Some(SpecState::Failed(e)) => e.clone(),
+            Some(SpecState::Loading) => "…".into(),
+            None => String::new(),
+        };
+        if !usage.is_empty() {
+            lines.push(Line::styled(
+                format!("   {usage}"),
+                Style::default().fg(Color::Yellow),
+            ));
         }
         lines
     }
 }
 
+fn launch(ctx: &Ctx, task: &str, args: Vec<String>, minimized: bool) -> Result<Flow> {
+    let name = form::shell_words(task, &args);
+    let mut cmd = vec!["mise".to_string(), "run".into(), task.into()];
+    cmd.extend(args);
+    ctx.launch(RunOpts {
+        cmd,
+        name: Some(format!("mise {name}")),
+        key: None,
+        replace: true,
+        cwd: Some(ctx.dir.clone()),
+        bounds: run::DEFAULT_BOUNDS,
+        minimized,
+        focus: !minimized,
+        id: None,
+        origin: Some("picker".into()),
+        env: None,
+    })?;
+    Ok(Flow::Quit)
+}
+
 impl PaneApp for TasksPane {
+    fn tick(&mut self, _ctx: &Ctx) {
+        while let Ok((name, spec)) = self.spec_rx.try_recv() {
+            let state = match spec {
+                Ok(spec) => SpecState::Ready(spec),
+                Err(e) => SpecState::Failed(format!("{e:#}")),
+            };
+            self.specs.insert(name, state);
+        }
+    }
+
+    fn tick_every(&self) -> Option<Duration> {
+        let loading = self.specs.values().any(|s| matches!(s, SpecState::Loading));
+        loading.then_some(Duration::from_millis(30))
+    }
+
     fn draw(&mut self, f: &mut Frame, ctx: &Ctx) {
         let area = f.area();
         let detail_h = (area.height * 2 / 5).clamp(4, 14);
@@ -250,10 +338,14 @@ impl PaneApp for TasksPane {
         ])
         .areas(area);
 
-        f.render_widget(
-            Paragraph::new(prompt_line("mise", &self.query, ctx)),
-            prompt,
-        );
+        let prompt_text = match &self.form {
+            Some(form) => Line::from(vec![
+                Span::styled(" mise › ", dim()),
+                Span::styled(form.task.clone(), bold()),
+            ]),
+            None => prompt_line("mise", &self.query, ctx),
+        };
+        f.render_widget(Paragraph::new(prompt_text), prompt);
         let count = format!(
             "{}/{}  {} ",
             self.matches.len(),
@@ -278,6 +370,27 @@ impl PaneApp for TasksPane {
                 Paragraph::new(Line::styled(" no mise tasks here", dim())),
                 list,
             );
+        }
+
+        self.prefetch(&ctx.dir);
+        if let Some(form) = &self.form {
+            f.render_widget(Paragraph::new(form.lines(ctx.focused)), list);
+            f.render_widget(
+                Paragraph::new(Line::styled("─".repeat(sep.width as usize), dim())),
+                sep,
+            );
+            f.render_widget(Paragraph::new(self.detail()), detail);
+            f.render_widget(
+                Paragraph::new(help_line(&[
+                    ("enter", "run"),
+                    ("ctrl-o", "run minimized"),
+                    ("←/→", "change"),
+                    ("↑/↓", "field"),
+                    ("esc", "back"),
+                ])),
+                help,
+            );
+            return;
         }
 
         scroll(&mut self.offset, self.selected, list.height as usize);
@@ -323,7 +436,7 @@ impl PaneApp for TasksPane {
             Paragraph::new(Line::styled("─".repeat(sep.width as usize), dim())),
             sep,
         );
-        f.render_widget(Paragraph::new(self.detail(ctx)), detail);
+        f.render_widget(Paragraph::new(self.detail()), detail);
         f.render_widget(
             Paragraph::new(help_line(&[
                 ("enter", "run"),
@@ -337,10 +450,12 @@ impl PaneApp for TasksPane {
     }
 
     fn key(&mut self, k: KeyEvent, ctx: &Ctx) -> Flow {
+        if self.form.is_some() {
+            return self.form_key(k, ctx);
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        let editing_query = self.args.is_none();
+        let last = self.matches.len().saturating_sub(1);
         match k.code {
-            KeyCode::Esc if self.args.is_some() => self.args = None,
             KeyCode::Esc if !self.query.is_empty() => {
                 self.query.clear();
                 self.refilter();
@@ -348,38 +463,26 @@ impl PaneApp for TasksPane {
             KeyCode::Esc => return Flow::Quit,
             KeyCode::Char('c') if ctrl => return Flow::Quit,
             KeyCode::Tab | KeyCode::BackTab => ctx.focus_sibling(),
-            KeyCode::Enter => return self.try_launch(ctx, k.modifiers.contains(KeyModifiers::ALT)),
-            KeyCode::Char('o') if ctrl => return self.try_launch(ctx, true),
-            KeyCode::Char('e') if ctrl => {
-                if self.current().is_some() {
-                    self.args = Some(self.args.take().unwrap_or_default());
-                }
+            KeyCode::Enter => {
+                return self.try_open(ctx, k.modifiers.contains(KeyModifiers::ALT), false);
             }
+            KeyCode::Char('o') if ctrl => return self.try_open(ctx, true, false),
+            KeyCode::Char('e') if ctrl => return self.try_open(ctx, false, true),
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Char('p' | 'k') if ctrl => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => {
-                self.selected = (self.selected + 1).min(self.matches.len().saturating_sub(1))
-            }
-            KeyCode::Char('n' | 'j') if ctrl => {
-                self.selected = (self.selected + 1).min(self.matches.len().saturating_sub(1))
-            }
+            KeyCode::Down => self.selected = (self.selected + 1).min(last),
+            KeyCode::Char('n' | 'j') if ctrl => self.selected = (self.selected + 1).min(last),
             KeyCode::Backspace => {
-                self.input().pop();
-                if editing_query {
-                    self.refilter();
-                }
+                self.query.pop();
+                self.refilter();
             }
             KeyCode::Char('u') if ctrl => {
-                self.input().clear();
-                if editing_query {
-                    self.refilter();
-                }
+                self.query.clear();
+                self.refilter();
             }
             KeyCode::Char(c) if !ctrl => {
-                self.input().push(c);
-                if editing_query {
-                    self.refilter();
-                }
+                self.query.push(c);
+                self.refilter();
             }
             _ => {}
         }
