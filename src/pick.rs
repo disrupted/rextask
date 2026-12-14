@@ -117,30 +117,6 @@ trait PaneApp {
     }
 }
 
-/// Rex starts commands with the server's bare PATH; make mise findable.
-fn ensure_path() {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    for extra in [
-        format!("{home}/.local/share/mise/shims"),
-        "/opt/homebrew/bin".into(),
-    ]
-    .iter()
-    .rev()
-    {
-        let p = PathBuf::from(extra);
-        if !dirs.contains(&p) {
-            dirs.insert(0, p);
-        }
-    }
-    if let Ok(joined) = std::env::join_paths(dirs) {
-        // SAFETY: called once at startup, before any thread is spawned.
-        unsafe { std::env::set_var("PATH", joined) };
-    }
-}
-
 /// Picker size in cells when none is given.
 pub const DEFAULT_SIZE: (u32, u32) = (100, 30);
 
@@ -170,7 +146,8 @@ pub fn open_float(dir: &Path, running: bool, size: (u32, u32)) -> Result<i32> {
         json!({ "block": {
             "flavor": TERMINAL_FLAVOR,
             "label": label,
-            "options": { "cwd": dir, "shell": "none", "login": false, "command": command },
+            // through the login shell, so the panes and their tasks get the user's PATH
+            "options": { "cwd": dir, "command": command },
         }})
     };
     let mut args = json!({
@@ -246,7 +223,6 @@ pub fn parse_size(s: &str) -> Result<(u32, u32)> {
 }
 
 pub fn run(pane: Pane, dir: PathBuf, focus: bool) -> Result<i32> {
-    ensure_path();
     let ctx = Ctx {
         rex: Rex::from_env()?,
         me: std::env::var("REX_BLOCK").ok(),
@@ -350,8 +326,9 @@ struct MiseTask {
     description: Option<String>,
     #[serde(default)]
     source: Option<PathBuf>,
+    /// Scripts, or `{ task = "x" }` / `{ tasks = [..] }` steps.
     #[serde(default)]
-    run: Option<Vec<String>>,
+    run: Value,
     #[serde(default)]
     file: Option<PathBuf>,
     #[serde(default)]
@@ -364,6 +341,45 @@ impl MiseTask {
     fn description(&self) -> &str {
         self.description.as_deref().unwrap_or("")
     }
+
+    fn run_lines(&self) -> Vec<String> {
+        let steps = match &self.run {
+            Value::Array(steps) => steps.as_slice(),
+            Value::Null => &[],
+            step => std::slice::from_ref(step),
+        };
+        steps
+            .iter()
+            .flat_map(|step| match step {
+                Value::String(s) => s.lines().map(str::to_owned).collect(),
+                Value::Object(o) => {
+                    let tasks: Vec<&str> = match (o.get("task"), o.get("tasks")) {
+                        (Some(Value::String(t)), _) => vec![t.as_str()],
+                        (_, Some(Value::Array(ts))) => {
+                            ts.iter().filter_map(Value::as_str).collect()
+                        }
+                        _ => vec![],
+                    };
+                    if tasks.is_empty() {
+                        vec![step.to_string()]
+                    } else {
+                        vec![format!("mise run {}", tasks.join(" ::: "))]
+                    }
+                }
+                other => vec![other.to_string()],
+            })
+            .collect()
+    }
+}
+
+/// Tasks from `mise tasks ls --json`, skipping entries this version can't read.
+fn parse_tasks(json: &[u8]) -> serde_json::Result<Vec<MiseTask>> {
+    let raw: Vec<Value> = serde_json::from_slice(json)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<MiseTask>(v).ok())
+        .filter(|t| !t.hide)
+        .collect())
 }
 
 struct Match {
@@ -391,12 +407,10 @@ impl TasksPane {
             .current_dir(dir)
             .output()
         {
-            Ok(out) if out.status.success() => {
-                match serde_json::from_slice::<Vec<MiseTask>>(&out.stdout) {
-                    Ok(t) => (t.into_iter().filter(|t| !t.hide).collect(), None),
-                    Err(e) => (vec![], Some(format!("unexpected `mise tasks` output: {e}"))),
-                }
-            }
+            Ok(out) if out.status.success() => match parse_tasks(&out.stdout) {
+                Ok(t) => (t, None),
+                Err(e) => (vec![], Some(format!("unexpected `mise tasks` output: {e}"))),
+            },
             Ok(out) => (
                 vec![],
                 Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
@@ -497,11 +511,8 @@ impl TasksPane {
         if !t.description().is_empty() {
             lines.push(Line::from(format!(" {}", t.description())));
         }
-        let body: Vec<String> = match (&t.run, &t.file) {
-            (Some(run), _) if !run.is_empty() => run
-                .iter()
-                .flat_map(|r| r.lines().map(str::to_owned).collect::<Vec<_>>())
-                .collect(),
+        let body: Vec<String> = match (t.run_lines(), &t.file) {
+            (run, _) if !run.is_empty() => run,
             (_, Some(file)) => vec![format!("file {}", tilde(file))],
             _ => vec![],
         };
@@ -997,7 +1008,31 @@ impl PaneApp for RunningPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip, duration, tidy};
+    use super::{clip, duration, parse_tasks, tidy};
+
+    #[test]
+    fn parses_monorepo_task_steps() {
+        let json = br#"[
+            {"name": "//:check", "run": [{"tasks": ["//backend:check", "//frontend:check"]}, "dprint check"]},
+            {"name": "//frontend:test", "run": [{"task": "test:unit"}, {"task": "test:e2e"}]},
+            {"name": "hidden", "run": ["x"], "hide": true},
+            {"name": 42}
+        ]"#;
+        let tasks = parse_tasks(json).unwrap();
+        let names: Vec<_> = tasks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["//:check", "//frontend:test"]);
+        assert_eq!(
+            tasks[0].run_lines(),
+            [
+                "mise run //backend:check ::: //frontend:check",
+                "dprint check"
+            ]
+        );
+        assert_eq!(
+            tasks[1].run_lines(),
+            ["mise run test:unit", "mise run test:e2e"]
+        );
+    }
 
     #[test]
     fn duration_stays_short() {
