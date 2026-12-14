@@ -8,8 +8,9 @@ use crate::osc::{self, Status};
 use crate::rex::Rex;
 use crate::state::{Exit, Task, now_ms};
 use anyhow::{Context, Result};
+use ratatui::crossterm::terminal;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 
@@ -29,6 +30,37 @@ pub fn forwardable(key: &str) -> bool {
 
 extern "C" fn ignore_signal(_: libc::c_int) {}
 
+/// Survive Ctrl-C/quit aimed at the foreground group so the exit status is
+/// still recorded. A handler (unlike SIG_IGN) is reset for the child on exec.
+fn survive_interrupts() {
+    // SAFETY: a zeroed sigaction is valid, and the handler does nothing.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = ignore_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Raw mode for the lifetime of the guard.
+struct RawMode;
+
+impl RawMode {
+    fn enable() -> std::io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
 pub fn exec(id: &str) -> Result<i32> {
     let task = Task::load(id)?;
     let rex = Rex::for_session(&task.session_id);
@@ -39,18 +71,7 @@ pub fn exec(id: &str) -> Result<i32> {
         }
     };
 
-    // Survive Ctrl-C/quit aimed at the foreground group so the exit status is
-    // still recorded. A handler (unlike SIG_IGN) is reset for the child on exec.
-    unsafe {
-        libc::signal(
-            libc::SIGINT,
-            ignore_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGQUIT,
-            ignore_signal as *const () as libc::sighandler_t,
-        );
-    }
+    survive_interrupts();
 
     let mut env: BTreeMap<String, String> = task
         .env()
@@ -111,7 +132,7 @@ pub fn exec(id: &str) -> Result<i32> {
         label(format!("✗ {} ({code})", task.name));
     }
 
-    if block.is_some() && unsafe { libc::isatty(0) } == 1 {
+    if block.is_some() && std::io::stdin().is_terminal() {
         let _ = write!(out, "\x1b[2mq/esc close · \\ minimize\x1b[0m");
         let _ = out.flush();
         finished_keys(&rex, id);
@@ -122,26 +143,23 @@ pub fn exec(id: &str) -> Result<i32> {
 /// After the run, keep the window and act on single keys. Closing goes through
 /// the API, so Rex doesn't ask to confirm like it does for ⌘W on a finished program.
 fn finished_keys(rex: &Rex, id: &str) {
-    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
+    let Ok(_raw) = RawMode::enable() else {
         return;
-    }
-    let mut raw = saved;
-    unsafe {
-        libc::cfmakeraw(&mut raw);
-        libc::tcsetattr(0, libc::TCSANOW, &raw);
-    }
+    };
+    let mut stdin = std::io::stdin().lock();
     let mut buf = [0u8; 64];
     loop {
-        let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
-            break;
-        }
+        let n = match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
         // Saved by `run` once Rex replied, so possibly after exec started.
         let Some(layer) = Task::load(id).ok().and_then(|t| t.layer_id) else {
             continue;
         };
-        match &buf[..n as usize] {
+        match &buf[..n] {
             // a lone Esc; arrow keys and focus reports start with Esc too
             b"q" | b"\x1b" | b"\x03" | b"\x04" => {
                 if rex.close_layer(&layer).is_err() {
@@ -154,7 +172,6 @@ fn finished_keys(rex: &Rex, id: &str) {
             _ => {}
         }
     }
-    unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
 }
 
 /// `script` gives the command a pty of its own and tees everything it prints
@@ -194,5 +211,29 @@ fn shell_quote(s: &str) -> String {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_only_when_needed() {
+        assert_eq!(shell_quote("cargo"), "cargo");
+        assert_eq!(shell_quote("--bounds=0.1,0.2"), "--bounds=0.1,0.2");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn keeps_the_blocks_terminal_variables() {
+        for key in ["PATH", "VIRTUAL_ENV", "NVIM"] {
+            assert!(forwardable(key), "{key}");
+        }
+        for key in ["REX_BLOCK", "TERM", "COLUMNS", "PWD", "SHLVL", "_"] {
+            assert!(!forwardable(key), "{key}");
+        }
     }
 }

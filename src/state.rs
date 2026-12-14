@@ -64,9 +64,8 @@ fn default_root() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
-        });
+        .or_else(|| std::env::home_dir().map(|h| h.join(".local/state")))
+        .unwrap_or_else(std::env::temp_dir);
     base.join("rextask")
 }
 
@@ -242,5 +241,42 @@ mod tests {
     #[test]
     fn new_ids_are_valid() {
         check_id(&new_id()).unwrap();
+    }
+
+    #[test]
+    fn base36_counts() {
+        assert_eq!(base36(0), "0");
+        assert_eq!(base36(35), "z");
+        assert_eq!(base36(36), "10");
+        assert_eq!(base36(36 * 36 * 36 - 1), "zzz");
+    }
+
+    // The only test that touches the state root, which is set once per process.
+    #[test]
+    fn resolves_unique_prefixes() {
+        let root = std::env::temp_dir().join(format!("rextask-test-{}", std::process::id()));
+        set_root(root.clone());
+        for id in ["abc1", "abc2", "xyz"] {
+            let task = Task {
+                id: id.into(),
+                name: id.into(),
+                key: id.into(),
+                cmd: vec!["true".into()],
+                cwd: "/".into(),
+                session_id: "session:x".into(),
+                window_id: None,
+                layer_id: None,
+                block_id: None,
+                origin: None,
+                created_at: 0,
+            };
+            task.create(&BTreeMap::new()).unwrap();
+            assert!(task.create(&BTreeMap::new()).is_err(), "duplicate id");
+        }
+        assert_eq!(resolve("x").unwrap().id, "xyz");
+        assert_eq!(resolve("abc1").unwrap().id, "abc1");
+        assert!(resolve("abc").is_err());
+        assert!(resolve("nope").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }

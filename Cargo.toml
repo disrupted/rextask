@@ -2,6 +2,9 @@
 name = "rextask"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Run tasks in native Rex floating windows"
+publish = false
 
 [dependencies]
 anyhow = "1.0.104"
@@ -11,3 +14,17 @@ nucleo-matcher = "0.3.1"
 ratatui = "0.30.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+uninlined_format_args = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

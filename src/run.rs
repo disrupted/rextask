@@ -140,3 +140,34 @@ pub fn run(rex: &Rex, opts: RunOpts) -> Result<Task> {
     }
     Ok(task)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bounds() {
+        assert_eq!(
+            parse_bounds("0.1, 0.2,0.5,0.6").unwrap(),
+            [0.1, 0.2, 0.5, 0.6]
+        );
+        for bad in [
+            "",
+            "0.1,0.2,0.5",
+            "a,b,c,d",
+            "0.6,0,0.5,1",
+            "0,0,0,1",
+            "-0.1,0,0.5,0.5",
+        ] {
+            assert!(parse_bounds(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn default_names_are_short() {
+        assert_eq!(default_name(&["cargo".into(), "test".into()]), "cargo test");
+        let long = default_name(&["x".repeat(80)]);
+        assert_eq!(long.chars().count(), 60);
+        assert!(long.ends_with('…'));
+    }
+}

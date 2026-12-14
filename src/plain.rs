@@ -2,8 +2,9 @@
 //! normalizes CRLF, and resolves carriage-return overwrites (progress bars)
 //! by keeping what the line ended up showing.
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default)]
 enum State {
+    #[default]
     Normal,
     Esc,
     EscIntermediate,
@@ -13,22 +14,12 @@ enum State {
     StrEsc,
 }
 
+#[derive(Default)]
 pub struct Plain {
     state: State,
     in_osc: bool,
     line: Vec<u8>,
     pending_cr: bool,
-}
-
-impl Default for Plain {
-    fn default() -> Self {
-        Self {
-            state: State::Normal,
-            in_osc: false,
-            line: Vec::new(),
-            pending_cr: false,
-        }
-    }
 }
 
 impl Plain {
