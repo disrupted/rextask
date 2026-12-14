@@ -1,10 +1,9 @@
 //! `rextask run`: create a floating Rex window running a command.
 
 use crate::exec::forwardable;
-use crate::rex::{Rex, TERMINAL_FLAVOR};
+use crate::rex::{Rex, terminal_block};
 use crate::state::{self, Task, now_ms};
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,12 +26,6 @@ pub struct RunOpts {
 pub const DEFAULT_BOUNDS: [f64; 4] = [0.08, 0.06, 0.84, 0.82];
 
 const PRUNE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-
-#[derive(Deserialize)]
-struct NewLayer {
-    layer_id: String,
-    block_ids: Vec<String>,
-}
 
 pub fn parse_bounds(s: &str) -> Result<[f64; 4]> {
     let parts: Vec<f64> = s
@@ -76,11 +69,7 @@ pub fn run(rex: &Rex, opts: RunOpts) -> Result<Task> {
     let key = opts.key.unwrap_or_else(|| name.clone());
 
     let view = rex.view()?;
-    // Float over the window of the caller (e.g. Neovim's pane), not whatever is active.
-    let window_id = std::env::var("REX_BLOCK")
-        .ok()
-        .and_then(|b| view.window_of_block(&b).map(|w| w.window_id.clone()))
-        .or(view.active_window_id.clone());
+    let window_id = view.caller_window().map(str::to_owned);
 
     state::prune_finished(PRUNE_AFTER_MS, |t| {
         t.session_id == rex.session
@@ -121,26 +110,19 @@ pub fn run(rex: &Rex, opts: RunOpts) -> Result<Task> {
     task.create(&env)?;
 
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-    let mut args = json!({
-        "bounds": opts.bounds,
-        "focus": opts.focus && !opts.minimized,
-        "layout": { "block": {
-            "flavor": TERMINAL_FLAVOR,
-            "label": format!("▶ {}", task.name),
-            "options": {
-                // login=false: with shell=none and a login default Rex loses the exit code.
-                "shell": "none",
-                "login": false,
-                "cwd": task.cwd,
-                "command": [exe, "exec", "--root", state::root(), task.id],
-                "exit": { "on_completion": false },
-            },
-        }},
-    });
-    if let Some(w) = &window_id {
-        args["window_id"] = json!(w);
-    }
-    let layer = match new_layer(rex, args) {
+    let block = terminal_block(
+        &format!("▶ {}", task.name),
+        json!({
+            // login=false: with shell=none and a login default Rex loses the exit code.
+            "shell": "none",
+            "login": false,
+            "cwd": task.cwd,
+            "command": [exe, "exec", "--root", state::root(), task.id],
+            "exit": { "on_completion": false },
+        }),
+    );
+    let focus = opts.focus && !opts.minimized;
+    let layer = match rex.new_layer(window_id.as_deref(), opts.bounds, focus, block) {
         Ok(layer) => layer,
         Err(err) => {
             let _ = task.remove();
@@ -157,13 +139,4 @@ pub fn run(rex: &Rex, opts: RunOpts) -> Result<Task> {
         rex.set_layer_state(layer, true, false)?;
     }
     Ok(task)
-}
-
-fn new_layer(rex: &Rex, args: serde_json::Value) -> Result<NewLayer> {
-    let reply = rex.call("session.new_layer", args)?;
-    let layer: NewLayer = serde_json::from_value(reply).context("parsing session.new_layer")?;
-    if layer.block_ids.is_empty() {
-        bail!("session.new_layer returned no block");
-    }
-    Ok(layer)
 }

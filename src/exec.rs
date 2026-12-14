@@ -31,10 +31,10 @@ extern "C" fn ignore_signal(_: libc::c_int) {}
 
 pub fn exec(id: &str) -> Result<i32> {
     let task = Task::load(id)?;
-    let rex = Rex::from_env().ok();
-    let block = std::env::var("REX_BLOCK").ok();
+    let rex = Rex::for_session(&task.session_id);
+    let block = crate::rex::caller_block();
     let label = |text: String| {
-        if let (Some(rex), Some(block)) = (&rex, &block) {
+        if let Some(block) = &block {
             let _ = rex.set_block_label(block, &text);
         }
     };
@@ -111,12 +111,10 @@ pub fn exec(id: &str) -> Result<i32> {
         label(format!("✗ {} ({code})", task.name));
     }
 
-    if let Some(rex) = &rex
-        && unsafe { libc::isatty(0) } == 1
-    {
+    if block.is_some() && unsafe { libc::isatty(0) } == 1 {
         let _ = write!(out, "\x1b[2mq/esc close · \\ minimize\x1b[0m");
         let _ = out.flush();
-        finished_keys(rex, id);
+        finished_keys(&rex, id);
     }
     Ok(code)
 }

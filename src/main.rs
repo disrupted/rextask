@@ -6,13 +6,16 @@ mod plain;
 mod rex;
 mod run;
 mod state;
+mod status;
 
 use anyhow::{Result, bail};
 use clap::{ArgAction, Parser, Subcommand};
 use rex::{Rex, View};
 use serde_json::json;
 use state::Task;
+use status::{TaskInfo, TaskState, open_layer};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 /// Run tasks in native Rex floating windows.
 #[derive(Parser)]
@@ -26,27 +29,8 @@ struct Cli {
 enum Cmd {
     /// Run a command in a new floating window.
     Run {
-        /// Display name (window label). Defaults to the command line.
-        #[arg(short, long)]
-        name: Option<String>,
-        /// Grouping key for --replace. Defaults to the name.
-        #[arg(short, long)]
-        key: Option<String>,
-        /// Close earlier, finished windows with the same key first.
-        #[arg(short, long)]
-        replace: bool,
-        /// Working directory. Defaults to the current one.
-        #[arg(short = 'C', long)]
-        cwd: Option<PathBuf>,
-        /// Window position and size as fractions: x,y,w,h.
-        #[arg(long, env = "REXTASK_BOUNDS", value_parser = run::parse_bounds)]
-        bounds: Option<[f64; 4]>,
-        /// Start minimized to a capsule.
-        #[arg(short, long)]
-        minimized: bool,
-        /// Focus the new window.
-        #[arg(long, default_value_t = true, action = ArgAction::Set)]
-        focus: bool,
+        #[command(flatten)]
+        task: RunArgs,
         /// Stream the output here and exit with the task's status.
         #[arg(short, long)]
         follow: bool,
@@ -56,17 +40,9 @@ enum Cmd {
         /// With --follow: strip escape sequences and resolve \r overwrites.
         #[arg(long)]
         plain: bool,
-        /// Use this task id instead of generating one.
-        #[arg(long)]
-        id: Option<String>,
-        /// Who started the task (shown in `ls`).
-        #[arg(long)]
-        origin: Option<String>,
         /// Print the created task as JSON.
         #[arg(long)]
         json: bool,
-        #[arg(trailing_var_arg = true, required = true, value_name = "COMMAND")]
-        command: Vec<String>,
     },
     /// Stream a task's output and exit with its status.
     Follow {
@@ -141,6 +117,57 @@ enum Cmd {
 }
 
 #[derive(clap::Args)]
+struct RunArgs {
+    /// Display name (window label). Defaults to the command line.
+    #[arg(short, long)]
+    name: Option<String>,
+    /// Grouping key for --replace. Defaults to the name.
+    #[arg(short, long)]
+    key: Option<String>,
+    /// Close earlier, finished windows with the same key first.
+    #[arg(short, long)]
+    replace: bool,
+    /// Working directory. Defaults to the current one.
+    #[arg(short = 'C', long)]
+    cwd: Option<PathBuf>,
+    /// Window position and size as fractions: x,y,w,h.
+    #[arg(long, env = "REXTASK_BOUNDS", value_parser = run::parse_bounds)]
+    bounds: Option<[f64; 4]>,
+    /// Start minimized to a capsule.
+    #[arg(short, long)]
+    minimized: bool,
+    /// Focus the new window.
+    #[arg(long, default_value_t = true, action = ArgAction::Set)]
+    focus: bool,
+    /// Use this task id instead of generating one.
+    #[arg(long)]
+    id: Option<String>,
+    /// Who started the task (shown in `ls`).
+    #[arg(long)]
+    origin: Option<String>,
+    #[arg(trailing_var_arg = true, required = true, value_name = "COMMAND")]
+    command: Vec<String>,
+}
+
+impl From<RunArgs> for run::RunOpts {
+    fn from(a: RunArgs) -> Self {
+        Self {
+            cmd: a.command,
+            name: a.name,
+            key: a.key,
+            replace: a.replace,
+            cwd: a.cwd,
+            bounds: a.bounds.unwrap_or(run::DEFAULT_BOUNDS),
+            minimized: a.minimized,
+            focus: a.focus,
+            id: a.id,
+            origin: a.origin,
+            env: None,
+        }
+    }
+}
+
+#[derive(clap::Args)]
 struct Target {
     /// Task id or unique prefix. Defaults to the most recent open task.
     id: Option<String>,
@@ -149,15 +176,14 @@ struct Target {
     key: Option<String>,
 }
 
-fn main() {
-    let code = match real_main() {
-        Ok(code) => code,
+fn main() -> ExitCode {
+    match real_main() {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(err) => {
             eprintln!("rextask: {err:#}");
-            1
+            ExitCode::FAILURE
         }
-    };
-    std::process::exit(code);
+    }
 }
 
 fn real_main() -> Result<i32> {
@@ -169,40 +195,17 @@ fn real_main() -> Result<i32> {
             exec::exec(&id)
         }
         Cmd::Run {
-            name,
-            key,
-            replace,
-            cwd,
-            bounds,
-            minimized,
-            focus,
+            task,
             follow,
             wait,
             plain,
-            id,
-            origin,
             json,
-            command,
         } => {
             let rex = Rex::from_env()?;
-            let task = run::run(
-                &rex,
-                run::RunOpts {
-                    cmd: command,
-                    name,
-                    key,
-                    replace,
-                    cwd,
-                    bounds: bounds.unwrap_or(run::DEFAULT_BOUNDS),
-                    minimized,
-                    focus,
-                    id,
-                    origin,
-                    env: None,
-                },
-            )?;
+            let task = run::run(&rex, task.into())?;
             if json {
-                println!("{}", task_json(&task, None));
+                let state = TaskState::of(&task, None);
+                println!("{}", serde_json::to_string(&TaskInfo::new(&task, &state))?);
             } else if !follow {
                 println!("{}", task.id);
             }
@@ -307,10 +310,6 @@ fn real_main() -> Result<i32> {
     }
 }
 
-pub fn open_layer<'a>(view: Option<&'a View>, task: &Task) -> Option<&'a rex::Layer> {
-    view?.layer(task.layer_id.as_deref()?)
-}
-
 /// Tasks of this session whose window is still open, newest first.
 fn session_tasks<'a>(rex: &'a Rex, view: &'a View) -> impl Iterator<Item = Task> + 'a {
     state::list()
@@ -340,35 +339,6 @@ fn layer_op(t: Target, op: impl Fn(&Rex, &str, &View) -> Result<()>) -> Result<i
     Ok(0)
 }
 
-/// (status, exit code, window state) of a task.
-pub fn status(task: &Task, view: Option<&View>) -> (&'static str, Option<i32>, &'static str) {
-    let window = match open_layer(view, task) {
-        Some(l) if l.minimized() => "minimized",
-        Some(_) => "open",
-        None => "closed",
-    };
-    match task.exit() {
-        Some(e) if e.code == 0 => ("ok", Some(0), window),
-        Some(e) => ("failed", Some(e.code), window),
-        None if window != "closed" => ("running", None, window),
-        None => ("lost", None, window),
-    }
-}
-
-fn task_json(task: &Task, view: Option<&View>) -> serde_json::Value {
-    let (st, code, window) = status(task, view);
-    let mut v = serde_json::to_value(task).unwrap_or_default();
-    v["status"] = json!(st);
-    v["exit_code"] = json!(code);
-    v["window"] = json!(window);
-    v["log"] = json!(task.log_path());
-    if let Some(e) = task.exit() {
-        v["started_at"] = json!(e.started_at);
-        v["finished_at"] = json!(e.finished_at);
-    }
-    v
-}
-
 fn list(all: bool, as_json: bool) -> Result<i32> {
     let rex = Rex::from_env().ok();
     let view = rex.as_ref().and_then(|r| r.view().ok());
@@ -377,16 +347,24 @@ fn list(all: bool, as_json: bool) -> Result<i32> {
         .filter(|t| all || rex.as_ref().is_none_or(|r| r.session == t.session_id))
         .collect();
     if as_json {
-        let items: Vec<_> = tasks.iter().map(|t| task_json(t, view.as_ref())).collect();
+        let states: Vec<_> = tasks
+            .iter()
+            .map(|t| TaskState::of(t, view.as_ref()))
+            .collect();
+        let items: Vec<_> = tasks
+            .iter()
+            .zip(&states)
+            .map(|(t, s)| TaskInfo::new(t, s))
+            .collect();
         println!("{}", serde_json::to_string(&items)?);
         return Ok(0);
     }
     let now = state::now_ms();
     for t in &tasks {
-        let (st, code, window) = status(t, view.as_ref());
-        let st = match code {
-            Some(c) if c != 0 => format!("{st}({c})"),
-            _ => st.to_string(),
+        let state = TaskState::of(t, view.as_ref());
+        let st = match state.failure() {
+            Some(c) => format!("{}({c})", state.status),
+            None => state.status.to_string(),
         };
         let age = (now.saturating_sub(t.created_at)) / 1000;
         let age = match age {
@@ -397,7 +375,7 @@ fn list(all: bool, as_json: bool) -> Result<i32> {
         };
         println!(
             "{:<12} {:<11} {:<9} {:>4}  {}",
-            t.id, st, window, age, t.name
+            t.id, st, state.window, age, t.name
         );
     }
     Ok(0)
