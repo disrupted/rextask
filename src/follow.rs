@@ -4,7 +4,7 @@
 use crate::plain::Plain;
 use crate::rex::Rex;
 use crate::state::Task;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::mpsc;
@@ -65,13 +65,15 @@ impl Tail<'_> {
     }
 }
 
-pub fn follow(rex: Option<Rex>, task: &Task, plain: bool, stream: bool) -> Result<i32> {
+pub fn follow(task: &Task, plain: bool, stream: bool) -> Result<i32> {
+    let Some(block) = task.block_id.clone() else {
+        bail!("task {} has no window", task.id)
+    };
+    let rex = Rex::for_session(&task.session_id);
     let (tx, rx) = mpsc::channel();
-    if let (Some(rex), Some(block)) = (rex, task.block_id.clone()) {
-        std::thread::spawn(move || {
-            let _ = tx.send(rex.wait(&block).unwrap_or(1));
-        });
-    }
+    std::thread::spawn(move || {
+        let _ = tx.send(rex.wait(&block));
+    });
 
     let mut out = std::io::stdout().lock();
     let mut tail = Tail {
@@ -82,25 +84,28 @@ pub fn follow(rex: Option<Rex>, task: &Task, plain: bool, stream: bool) -> Resul
         buf: vec![0u8; 64 * 1024],
         pending: Vec::new(),
     };
-    let mut rex_exit: Option<(i32, Instant)> = None;
+    let mut ended: Option<(Option<String>, Instant)> = None;
 
     loop {
         let got = tail.drain(&mut out)?;
-        let code = match task.exit() {
-            Some(exit) => Some(exit.code),
-            None => {
-                if rex_exit.is_none() {
-                    rex_exit = rx.try_recv().ok().map(|c| (c, Instant::now()));
-                }
-                // The block ended without exec recording a status (e.g. closed).
-                rex_exit
-                    .filter(|(_, at)| at.elapsed() > EXIT_GRACE)
-                    .map(|(c, _)| c)
-            }
-        };
-        if let Some(code) = code {
+        if let Some(exit) = task.exit() {
             tail.finish(&mut out)?;
-            return Ok(code);
+            return Ok(exit.code);
+        }
+        if ended.is_none() {
+            ended = match rx.try_recv() {
+                Ok(reply) => Some((reply?, Instant::now())),
+                Err(_) => None,
+            };
+        }
+        if let Some((rex_err, at)) = &ended
+            && at.elapsed() > EXIT_GRACE
+        {
+            tail.finish(&mut out)?;
+            let why = rex_err
+                .as_deref()
+                .map_or("its window was closed".into(), |e| format!("rex: {e}"));
+            bail!("task {} ended without an exit status ({why})", task.id);
         }
         if !got {
             std::thread::sleep(Duration::from_millis(40));

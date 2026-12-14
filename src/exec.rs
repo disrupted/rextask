@@ -7,7 +7,7 @@
 use crate::osc::{self, Status};
 use crate::rex::Rex;
 use crate::state::{Exit, Task, now_ms};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
@@ -54,7 +54,7 @@ pub fn exec(id: &str) -> Result<i32> {
 
     let mut env: BTreeMap<String, String> = task
         .env()
-        .unwrap_or_default()
+        .with_context(|| format!("reading the environment of task {id}"))?
         .into_iter()
         .filter(|(k, _)| !block_owned(k))
         .collect();
@@ -68,8 +68,12 @@ pub fn exec(id: &str) -> Result<i32> {
     osc::report(&task.name, Status::Working);
 
     let started_at = now_ms();
-    let mut cmd = script_command(&task);
+    let mut cmd = script_command(&task, env.get("SHELL"));
     cmd.env_clear().envs(&env).current_dir(&task.cwd);
+    if cfg!(not(target_os = "macos")) {
+        // script -c runs the line with $SHELL, and shell_quote is POSIX.
+        cmd.env("SHELL", "/bin/sh");
+    }
     let code = match cmd.status() {
         Ok(status) => status
             .code()
@@ -80,11 +84,13 @@ pub fn exec(id: &str) -> Result<i32> {
         }
     };
     let finished_at = now_ms();
-    let _ = task.write_exit(&Exit {
+    if let Err(err) = task.write_exit(&Exit {
         code,
         started_at,
         finished_at,
-    });
+    }) {
+        eprintln!("rextask: recording the exit status: {err:#}");
+    }
 
     let secs = (finished_at - started_at) as f64 / 1000.0;
     let summary = format!("exit {code} · {secs:.1}s");
@@ -155,7 +161,7 @@ fn finished_keys(rex: &Rex, id: &str) {
 
 /// `script` gives the command a pty of its own and tees everything it prints
 /// into the log, flushed as it arrives.
-fn script_command(task: &Task) -> Command {
+fn script_command(task: &Task, shell: Option<&String>) -> Command {
     let log = task.log_path();
     if cfg!(target_os = "macos") {
         let mut cmd = Command::new("/usr/bin/script");
@@ -164,12 +170,19 @@ fn script_command(task: &Task) -> Command {
     } else {
         // util-linux: -f flush, -e propagate exit code, -c through $SHELL
         let mut cmd = Command::new("script");
-        let line = task
-            .cmd
-            .iter()
-            .map(|a| shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut line = String::new();
+        if let Some(shell) = shell {
+            line = format!("SHELL={} ", shell_quote(shell));
+        }
+        line.push_str("exec ");
+        line.push_str(
+            &task
+                .cmd
+                .iter()
+                .map(|a| shell_quote(a))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
         cmd.args(["-q", "-f", "-e", "-c", &line]).arg(&log);
         cmd
     }

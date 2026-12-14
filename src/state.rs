@@ -80,6 +80,19 @@ pub fn new_id() -> String {
     format!("{}{:0>3}", base36(now_ms()), base36(noise as u64))
 }
 
+/// Ids name directories, so they must not contain `/`, `.` or the like.
+pub fn check_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !ok {
+        bail!("invalid task id {id:?}: use 1-64 of a-z, 0-9, - and _");
+    }
+    Ok(())
+}
+
 fn base36(mut n: u64) -> String {
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     if n == 0 {
@@ -121,11 +134,15 @@ impl Task {
         self.dir().join("exit.json")
     }
 
+    /// Fails when a task with this id exists.
     pub fn create(&self, env: &BTreeMap<String, String>) -> Result<()> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(self.dir())?;
+        check_id(&self.id)?;
+        let mut dir = fs::DirBuilder::new();
+        dir.mode(0o700);
+        dir.recursive(true).create(root())?;
+        dir.recursive(false)
+            .create(self.dir())
+            .with_context(|| format!("creating task {}", self.id))?;
         write_atomic(
             &self.dir().join("env.json"),
             &serde_json::to_vec(env)?,
@@ -143,6 +160,7 @@ impl Task {
     }
 
     pub fn load(id: &str) -> Result<Self> {
+        check_id(id)?;
         let path = root().join(id).join("task.json");
         let data = fs::read(&path).with_context(|| format!("no task {id}"))?;
         serde_json::from_slice(&data).with_context(|| format!("parsing {}", path.display()))
@@ -180,6 +198,17 @@ pub fn list() -> Vec<Task> {
     tasks
 }
 
+/// Delete finished tasks that ended more than `age_ms` ago, except `keep`.
+pub fn prune_finished(age_ms: u64, keep: impl Fn(&Task) -> bool) -> Result<()> {
+    let cutoff = now_ms().saturating_sub(age_ms);
+    for task in list() {
+        if task.exit().is_some_and(|e| e.finished_at < cutoff) && !keep(&task) {
+            task.remove()?;
+        }
+    }
+    Ok(())
+}
+
 /// Resolve an id or unique id prefix.
 pub fn resolve(id: &str) -> Result<Task> {
     if let Ok(t) = Task::load(id) {
@@ -193,5 +222,25 @@ pub fn resolve(id: &str) -> Result<Task> {
         1 => Ok(matches.into_iter().next().unwrap()),
         0 => bail!("no task matches {id:?}"),
         n => bail!("{n} tasks match {id:?}, be more specific"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_ids_cannot_leave_the_state_dir() {
+        for id in ["mxn6w31erm9", "nv67a1b2c", "build_1-a"] {
+            assert!(check_id(id).is_ok(), "{id}");
+        }
+        for id in ["", "..", "a/b", "../x", "A", "a b", &"x".repeat(65)] {
+            assert!(check_id(id).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn new_ids_are_valid() {
+        check_id(&new_id()).unwrap();
     }
 }

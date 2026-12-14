@@ -791,7 +791,7 @@ impl RunningPane {
             focus: true,
             id: None,
             origin: Some("picker".into()),
-            env: t.env().ok(),
+            env: Some(t.env()?),
         })
     }
 

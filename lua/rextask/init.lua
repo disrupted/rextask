@@ -69,8 +69,12 @@ function M.close_finished() M.exec({ 'close', '--finished' }) end
 ---@param cb fun(tasks: table[])
 function M.list(cb)
     M.exec({ 'list', '--json' }, function(out)
-        local ok, tasks = pcall(vim.json.decode, out)
-        cb(ok and tasks or {})
+        local ok, tasks = pcall(vim.json.decode, out, { luanil = { object = true, array = true } })
+        if not ok then
+            vim.notify('rextask list: ' .. tasks, vim.log.levels.WARN, { title = 'rextask' })
+            tasks = {}
+        end
+        cb(tasks)
     end)
 end
 

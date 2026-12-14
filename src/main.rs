@@ -207,16 +207,12 @@ fn real_main() -> Result<i32> {
                 println!("{}", task.id);
             }
             if follow || wait {
-                return follow::follow(Some(rex), &task, plain, follow);
+                return follow::follow(&task, plain, follow);
             }
             Ok(0)
         }
-        Cmd::Follow { id, plain } => {
-            follow::follow(Rex::from_env().ok(), &state::resolve(&id)?, plain, true)
-        }
-        Cmd::Wait { id } => {
-            follow::follow(Rex::from_env().ok(), &state::resolve(&id)?, false, false)
-        }
+        Cmd::Follow { id, plain } => follow::follow(&state::resolve(&id)?, plain, true),
+        Cmd::Wait { id } => follow::follow(&state::resolve(&id)?, false, false),
         Cmd::Log { id, tail, raw } => {
             let task = state::resolve(&id)?;
             let data = std::fs::read(task.log_path()).unwrap_or_default();
@@ -296,7 +292,8 @@ fn real_main() -> Result<i32> {
         }
         Cmd::Prune => {
             let rex = Rex::from_env().ok();
-            let view = rex.as_ref().and_then(|r| r.view().ok());
+            // Without a view every window would look closed.
+            let view = rex.as_ref().map(Rex::view).transpose()?;
             for task in state::list() {
                 let in_this_session = rex.as_ref().is_some_and(|r| r.session == task.session_id);
                 let open = in_this_session && open_layer(view.as_ref(), &task).is_some();

@@ -4,6 +4,7 @@ use crate::exec::forwardable;
 use crate::rex::{Rex, TERMINAL_FLAVOR};
 use crate::state::{self, Task, now_ms};
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,6 +25,14 @@ pub struct RunOpts {
 }
 
 pub const DEFAULT_BOUNDS: [f64; 4] = [0.08, 0.06, 0.84, 0.82];
+
+const PRUNE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Deserialize)]
+struct NewLayer {
+    layer_id: String,
+    block_ids: Vec<String>,
+}
 
 pub fn parse_bounds(s: &str) -> Result<[f64; 4]> {
     let parts: Vec<f64> = s
@@ -72,6 +81,13 @@ pub fn run(rex: &Rex, opts: RunOpts) -> Result<Task> {
         .ok()
         .and_then(|b| view.window_of_block(&b).map(|w| w.window_id.clone()))
         .or(view.active_window_id.clone());
+
+    state::prune_finished(PRUNE_AFTER_MS, |t| {
+        t.session_id == rex.session
+            && t.layer_id
+                .as_deref()
+                .is_some_and(|l| view.layer(l).is_some())
+    })?;
 
     if opts.replace {
         // Only finished ones: a sibling still running (e.g. parallel test runs) is kept.
@@ -124,9 +140,15 @@ pub fn run(rex: &Rex, opts: RunOpts) -> Result<Task> {
     if let Some(w) = &window_id {
         args["window_id"] = json!(w);
     }
-    let reply = rex.call("session.new_layer", args)?;
-    task.layer_id = reply["layer_id"].as_str().map(str::to_owned);
-    task.block_id = reply["block_ids"][0].as_str().map(str::to_owned);
+    let layer = match new_layer(rex, args) {
+        Ok(layer) => layer,
+        Err(err) => {
+            let _ = task.remove();
+            return Err(err);
+        }
+    };
+    task.layer_id = Some(layer.layer_id);
+    task.block_id = layer.block_ids.into_iter().next();
     task.save()?;
 
     if opts.minimized
@@ -135,4 +157,13 @@ pub fn run(rex: &Rex, opts: RunOpts) -> Result<Task> {
         rex.set_layer_state(layer, true, false)?;
     }
     Ok(task)
+}
+
+fn new_layer(rex: &Rex, args: serde_json::Value) -> Result<NewLayer> {
+    let reply = rex.call("session.new_layer", args)?;
+    let layer: NewLayer = serde_json::from_value(reply).context("parsing session.new_layer")?;
+    if layer.block_ids.is_empty() {
+        bail!("session.new_layer returned no block");
+    }
+    Ok(layer)
 }

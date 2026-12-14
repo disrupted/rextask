@@ -27,6 +27,13 @@ impl Rex {
         Ok(Self { bin, session })
     }
 
+    pub fn for_session(session: &str) -> Self {
+        Self {
+            bin: find_rex(),
+            session: session.to_owned(),
+        }
+    }
+
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.bin);
         cmd.stdin(Stdio::null());
@@ -78,16 +85,18 @@ impl Rex {
         serde_json::from_value(v).context("parsing session.view")
     }
 
-    /// Block until the terminal's program exits; returns its exit status
-    /// (1 if the block closed before reporting one).
-    pub fn wait(&self, block_id: &str) -> Result<i32> {
-        let status = self
+    /// Block until the block's program ends or the block is gone. Returns Rex's
+    /// error message, if any. The status is ignored: `exec` outlives the
+    /// command, so it is never the task's.
+    pub fn wait(&self, block_id: &str) -> Result<Option<String>> {
+        let out = self
             .command()
             .args(["wait", "-s", &self.session, block_id])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        Ok(status.code().unwrap_or(1))
+            .output()
+            .with_context(|| format!("running {}", self.bin.display()))?;
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Ok((!stderr.is_empty()).then_some(stderr))
     }
 
     pub fn set_layer_state(&self, layer_id: &str, minimized: bool, focus: bool) -> Result<()> {

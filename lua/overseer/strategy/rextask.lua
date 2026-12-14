@@ -130,10 +130,13 @@ function Strategy:start(task)
             end
         end,
     })
-    self.job_id = job_id
     if job_id <= 0 then
         log.error('rextask: failed to start %s (is %s executable?)', task.name, rextask.config.bin)
+        ---@diagnostic disable-next-line: invisible
+        task:on_exit(1)
+        return
     end
+    self.job_id = job_id
 end
 
 ---Stop following; the Rex window keeps whatever ran in it.
