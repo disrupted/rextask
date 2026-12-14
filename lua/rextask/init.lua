@@ -16,8 +16,8 @@ end
 ---True when Neovim runs inside Rex and the CLI is installed.
 ---@return boolean
 function M.available()
-    local session = vim.env.REX_SESSION
-    return session ~= nil and session ~= '' and vim.fn.executable(M.config.bin) == 1
+    local block = vim.env.REX_BLOCK or vim.env.REX_SESSION
+    return block ~= nil and block ~= '' and vim.fn.executable(M.config.bin) == 1
 end
 
 ---Run `rextask <args>` asynchronously; errors are reported via vim.notify.

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const TERMINAL_FLAVOR: &str = "com.superlogical.terminal.shell";
@@ -14,16 +14,17 @@ pub struct Rex {
 }
 
 impl Rex {
-    /// Connect to the session this process runs in (`$REX_SESSION`).
+    /// Connect to the session this process runs in: `$REX_SESSION` when a
+    /// caller sets it, else the session that holds `$REX_BLOCK`.
     pub fn from_env() -> Result<Self> {
-        let session = std::env::var("REX_SESSION")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("not running inside Rex ($REX_SESSION is not set)"))?;
-        Ok(Self {
-            bin: find_rex(),
-            session,
-        })
+        let var = |k| std::env::var(k).ok().filter(|s| !s.is_empty());
+        let bin = find_rex();
+        let session = match (var("REX_SESSION"), var("REX_BLOCK")) {
+            (Some(session), _) => session,
+            (None, Some(block)) => session_of(&bin, &block)?,
+            (None, None) => bail!("not running inside Rex ($REX_BLOCK is not set)"),
+        };
+        Ok(Self { bin, session })
     }
 
     fn command(&self) -> Command {
@@ -117,6 +118,26 @@ impl Rex {
         )
         .map(|_| ())
     }
+}
+
+/// `-s` takes a block id, but API args need the real `session:` id.
+fn session_of(bin: &Path, block: &str) -> Result<String> {
+    let out = Command::new(bin)
+        .stdin(Stdio::null())
+        .args(["api", "call", "-s", block, "session.view", "{}"])
+        .output()
+        .with_context(|| format!("running {}", bin.display()))?;
+    if !out.status.success() {
+        bail!(
+            "finding the session of {block}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let view: Value = serde_json::from_slice(&out.stdout).context("parsing session.view")?;
+    view["session_id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("session.view of {block} has no session_id"))
 }
 
 fn find_rex() -> PathBuf {
