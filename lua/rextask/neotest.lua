@@ -10,14 +10,18 @@ function M.setup(opts)
         return
     end
     local mt = getmetatable(strategy)
-    if not mt or mt.__rextask then
+    if mt and mt.__rextask then
+        return
+    end
+    if not mt or type(mt.__call) ~= 'function' then
+        vim.notify('rextask: unexpected neotest overseer strategy, attach keeps its default', vim.log.levels.WARN)
         return
     end
     local call = mt.__call
     mt.__rextask = true
     mt.__call = function(self, ...)
         local process = call(self, ...)
-        if require('rextask').available() then
+        if type(process) == 'table' and require('rextask').available() then
             process.attach = function()
                 require('rextask').show({ key = key })
             end

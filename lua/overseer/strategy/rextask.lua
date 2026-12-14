@@ -7,7 +7,7 @@ local log = require('overseer.log')
 local overseer = require('overseer')
 local util = require('overseer.util')
 
----@class (exact) overseer.RextaskStrategyOpts
+---@class (exact) rextask.StrategyOpts
 ---@field minimized? boolean Start the window minimized to a capsule (default false)
 ---@field focus? boolean Focus the window when it opens (default false)
 ---@field key? string Windows with the same key replace each other (default: task name)
@@ -15,8 +15,8 @@ local util = require('overseer.util')
 ---@field bounds? string Window bounds "x,y,w,h"
 ---@field fallback? overseer.Serialized Strategy to use outside Rex (default "jobstart")
 
----@class overseer.RextaskStrategy : overseer.Strategy
----@field opts overseer.RextaskStrategyOpts
+---@class rextask.Strategy : overseer.Strategy
+---@field opts rextask.StrategyOpts
 ---@field bufnr nil|integer
 ---@field job_id nil|integer
 ---@field id nil|string rextask id of the current run
@@ -28,7 +28,7 @@ local function new_id()
     return ('nv%x%x%x'):format(os.time(), vim.fn.getpid(), counter)
 end
 
----@param opts? overseer.RextaskStrategyOpts
+---@param opts? rextask.StrategyOpts
 ---@return overseer.Strategy
 function Strategy.new(opts)
     opts = vim.tbl_extend('keep', opts or {}, {

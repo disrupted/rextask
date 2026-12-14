@@ -4,10 +4,14 @@ local M = {}
 ---Make `rextask` the default strategy for tasks that don't pick one, while
 ---Neovim runs inside Rex. Covers templates, orchestrator subtasks and
 ---neotest (overseer has no config option for the default strategy).
----@param strategy_opts? overseer.RextaskStrategyOpts
+---@param strategy_opts? rextask.StrategyOpts
 function M.set_default_strategy(strategy_opts)
     local Task = require('overseer.task')
     if Task.__rextask_new then
+        return
+    end
+    if type(Task.new) ~= 'function' then
+        vim.notify('rextask: overseer.task has no Task.new, keeping the default strategy', vim.log.levels.WARN)
         return
     end
     local new = Task.new
@@ -23,11 +27,11 @@ end
 
 ---The rextask strategy of a task, if it runs with one.
 ---@param task overseer.Task
----@return overseer.RextaskStrategy|nil
+---@return rextask.Strategy|nil
 function M.strategy(task)
     local s = task.strategy
     if s and s.name == 'rextask' and s.show then
-        return s --[[@as overseer.RextaskStrategy]]
+        return s --[[@as rextask.Strategy]]
     end
 end
 

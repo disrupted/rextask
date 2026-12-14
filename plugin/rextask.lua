@@ -22,9 +22,13 @@ end, {
     nargs = '*',
     desc = 'Control rextask windows in Rex',
     complete = function(arglead, line)
-        if #vim.split(line, '%s+') > 2 then
+        local words = vim.split(line, '%s+')
+        local choices = verbs
+        if #words == 3 and words[2] == 'pick' then
+            choices = { 'tasks', 'running' }
+        elseif #words > 2 then
             return {}
         end
-        return vim.tbl_filter(function(v) return vim.startswith(v, arglead) end, verbs)
+        return vim.tbl_filter(function(v) return vim.startswith(v, arglead) end, choices)
     end,
 })

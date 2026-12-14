@@ -4,13 +4,26 @@ local M = {}
 ---@class rextask.Config
 ---@field bin string Path to the rextask executable
 ---@field bounds? string Default window bounds "x,y,w,h" (fractions of the Rex window)
+---@field root fun(): string? Project directory for the mise task picker
+
+---@class rextask.Opts
+---@field bin? string Path to the rextask executable (default "rextask")
+---@field bounds? string Default window bounds "x,y,w,h" (fractions of the Rex window)
+---@field root? fun(): string? Project directory for the mise task picker (default: the current directory)
+
+---@type rextask.Config
 M.config = {
     bin = 'rextask',
+    root = vim.fn.getcwd,
 }
 
----@param opts? rextask.Config
+---@param opts? rextask.Opts
 function M.setup(opts)
-    M.config = vim.tbl_extend('force', M.config, opts or {})
+    opts = opts or {}
+    vim.validate('bin', opts.bin, 'string', true)
+    vim.validate('bounds', opts.bounds, 'string', true)
+    vim.validate('root', opts.root, 'function', true)
+    M.config = vim.tbl_extend('force', M.config, opts)
 end
 
 ---True when Neovim runs inside Rex and the CLI is installed.
@@ -37,8 +50,10 @@ function M.exec(args, on_done)
     end)
 end
 
+---@alias rextask.Target string|{id?: string, key?: string} Task id, or the latest open task with this key
+
 ---@param verb string
----@param target? string|{id?: string, key?: string}
+---@param target? rextask.Target
 local function target_cmd(verb, target)
     local args = { verb }
     if type(target) == 'string' then
@@ -54,14 +69,19 @@ local function target_cmd(verb, target)
 end
 
 ---Restore and focus a task window (default: most recent).
+---@param target? rextask.Target
 function M.show(target) target_cmd('show', target) end
 ---Minimize a task window to its capsule.
+---@param target? rextask.Target
 function M.hide(target) target_cmd('hide', target) end
 ---Show if minimized, minimize otherwise.
+---@param target? rextask.Target
 function M.toggle(target) target_cmd('toggle', target) end
 ---Send Ctrl-C to a running task.
+---@param target? rextask.Target
 function M.stop(target) target_cmd('stop', target) end
 ---Close a task window.
+---@param target? rextask.Target
 function M.close(target) target_cmd('close', target) end
 ---Close every finished task window.
 function M.close_finished() M.exec({ 'close', '--finished' }) end
@@ -103,7 +123,7 @@ end
 function M.pick(opts)
     opts = opts or {}
     local rex = vim.env.REX_BIN_DIR and (vim.env.REX_BIN_DIR .. '/rex') or 'rex'
-    local args = { rex, 'do', 'rextask_pick', 'cwd=' .. (opts.cwd or vim.g.workspace_root or vim.fn.getcwd()) }
+    local args = { rex, 'do', 'rextask_pick', 'cwd=' .. (opts.cwd or M.config.root() or vim.fn.getcwd()) }
     if opts.mode then table.insert(args, 'mode=' .. opts.mode) end
     vim.system(args, { text = true }, function(res)
         if res.code ~= 0 then

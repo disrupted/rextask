@@ -14,7 +14,7 @@ return {
             default = 'failure',
         },
         close = {
-            desc = 'When to close the window on completion',
+            desc = 'When to close the window on completion (ignored when it is shown)',
             type = 'enum',
             choices = { 'success', 'never' },
             default = 'never',
