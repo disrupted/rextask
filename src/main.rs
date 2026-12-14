@@ -270,9 +270,10 @@ fn real_main() -> Result<i32> {
             } else {
                 vec![target(&rex, &view, &t)?]
             };
+            // a window already closed by --replace or by hand counts as closed
             for task in tasks {
-                if let Some(layer) = &task.layer_id {
-                    rex.close_layer(layer)?;
+                if let Some(layer) = open_layer(Some(&view), &task) {
+                    rex.close_layer(&layer.layer_id)?;
                 }
             }
             Ok(0)
