@@ -1,4 +1,4 @@
-# rextask (working title)
+# rextask
 
 Run tasks in native [Rex](https://www.superlogical.com/rex) floating windows: from
 Neovim (overseer.nvim / neotest), from a shell, or from a mise task picker.
@@ -51,16 +51,17 @@ plain lines and exits with the task's code.
    block for an `app=rextask` program-status record and otherwise returns
    `false`, so the key reaches the terminal as usual.
 
-## Rex quirks this works around (preview.14, API rev 12)
+## Notes
 
-- `shell:"none"` with the default `login` reports exit code 0 for every program.
-  Setting `login:false` fixes it (Discord feedback 1568733896332542012).
-- Blocks get the Rex server's environment, not the caller's, and there is no
-  per-block env option yet. `rextask` forwards the environment itself.
-- `rex block stream` is "not implemented" and terminal blocks expose no output
-  stream, hence the `script` log.
-- Minimized capsules don't show program status yet, so the block label carries
-  ✓/✗ instead.
+- Blocks get the Rex server's environment, not the caller's, so `run` saves the
+  caller's environment and `exec` restores it.
+- Terminal blocks expose no output stream, so `exec` logs through `script`.
+- Task blocks use `shell:"none", login:false`. With the default `login`, Rex
+  reports exit code 0 for every program.
+- `rextask` finds its Rex session from `$REX_BLOCK`. Set `$REX_SESSION` to
+  use another session.
+- `run` deletes records of tasks that finished more than 7 days ago.
+  `prune` deletes every record whose window is gone.
 
 ## Development
 
